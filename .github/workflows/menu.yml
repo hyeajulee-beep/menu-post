@@ -40,6 +40,11 @@ on:
         required: false
         default: ''
         type: string
+      prefix:
+        description: '메시지 첫 줄 앞에 붙일 표시(예: [TEST]). 테스트 전송용'
+        required: false
+        default: ''
+        type: string
   # 외부 스케줄러(cron-job.org 등)가 메뉴 창 동안 10분 간격으로 호출하는 주 트리거.
   # GitHub 자체 크론이 정시에 잘 안 떠서 도입. event_type(lunch/dinner)으로 끼니 지정.
   # 각 호출마다 스크립트가 --once로 1회 조회 후 종료하고, 멱등성으로 중복 전송을 막는다.
@@ -125,8 +130,10 @@ jobs:
           fi
 
       - name: Send menu to Slack
-        run: python menu_to_slack.py --meal "${{ steps.meal.outputs.meal }}" ${{ steps.meal.outputs.mode }} ${{ steps.meal.outputs.date }}
+        run: python menu_to_slack.py --meal "${{ steps.meal.outputs.meal }}" ${{ steps.meal.outputs.mode }} ${{ steps.meal.outputs.date }} --prefix "$PREFIX"
         env:
+          # 수동 실행 입력. env로 받아 셸 주입을 막는다(schedule/dispatch에선 빈 값).
+          PREFIX: ${{ inputs.prefix }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           # 선택(폴백): 게시 대상은 봇이 초대된 채널 전부를 매 실행 때 조회한다.
           # 토큰에 channels:read/groups:read가 없는 경우에만 이 채널 하나로 폴백.

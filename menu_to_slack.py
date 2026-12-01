@@ -589,6 +589,12 @@ def main():
         metavar="YYYY-MM-DDTHH:MM",
         help="전송 대신, 이 시각(KST) 이후 보낸 해당 끼니 봇 메시지만 모든 채널에서 삭제",
     )
+    parser.add_argument(
+        "--prefix",
+        default="",
+        help="메시지 첫 줄 앞에 붙일 표시(예: [TEST]). 헤더가 달라지므로 정식 전송의 "
+        "중복 방지와 서로 영향을 주지 않는다",
+    )
     args = parser.parse_args()
 
     if args.list_channels:
@@ -630,6 +636,8 @@ def main():
         return
 
     message, ordered = build_message(matched, date_str, date_re, keyword)
+    if args.prefix.strip():
+        message = f"{args.prefix.strip()} {message}"
     log(f"포스트 {len(ordered)}개 매칭:\n{message}")
 
     expected = MEALS[args.meal]["expected_posts"]
