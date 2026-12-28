@@ -259,7 +259,7 @@ def is_weekly_for(post, monday):
     """주간메뉴표 포스트가 monday 주의 것으로 갱신됐으면 True.
 
     제목 날짜가 그 주(월~일) 안이면 확정이다. 제목 날짜가 그 주보다 뒤면 다음 주 것을
-    미리 올린 것이므로 아니다 — 금요일 저녁에 뜬 run이 다음 주 표를 이번 주 것으로
+    미리 올린 것이므로 아니다 — 주 후반의 수동 실행이 다음 주 표를 이번 주 것으로
     올리지 않게. 제목에 날짜가 없거나 지난 날짜면 수정 시각으로 판정한다: 식당이
     이미지만 바꾸고 제목을 안 고쳤거나(일간 포스트에서도 날짜 오기가 있었다) 제목 형식을
     바꾼 경우로, 직전 토요일 0시 이후에 수정됐으면 이번 주 것으로 본다.
@@ -643,7 +643,7 @@ def post_weekly_to_channel(client, channel, label, message, images, oldest, rese
         ]
         if fresh:
             return max(fresh, key=lambda m: float(m["ts"]))["ts"]
-    raise ChannelFailure("게시한 메시지를 채널 기록에서 못 찾아 핀 보류(다음 발동이 핀)")
+    raise ChannelFailure("게시한 메시지를 채널 기록에서 못 찾아 핀 보류(다음 발동·수동 실행이 핀)")
 
 
 def pin_weekly(client, channel, label, ts, header_re, mine):
@@ -683,7 +683,8 @@ def send_weekly_to_slack(message, images, oldest, header_re, resend=False):
     """봇이 초대된 모든 채널에 주간메뉴표를 게시하고 핀한다.
 
     게시와 핀은 각각 멱등이다 — 이미 올라가 있으면 다시 올리지 않고 핀만 확인한다.
-    그래서 게시는 됐는데 핀이 실패한 run(핀 스코프 누락 등)은 다음 발동이 핀만 마저 한다.
+    그래서 게시는 됐는데 핀이 실패한 run(핀 스코프 누락 등)은 그 주 안에 다시 실행하면
+    (월요일 10시대의 다음 발동이나 수동 실행) 핀만 마저 한다.
     한 채널의 실패는 그 채널만 건너뛰고 계속하되, 끝에 RuntimeError로 run을 실패
     표시해 Actions에서 보이게 한다.
     """
@@ -725,7 +726,7 @@ def send_weekly_to_slack(message, images, oldest, header_re, resend=False):
             if err == "missing_scope":
                 hint = (
                     f" — 슬랙 앱에 {e.response.get('needed') or 'pins:write, pins:read'} "
-                    "스코프를 추가하고 재설치할 것(README 참고). 그 뒤 다음 발동이 핀만 마저 한다"
+                    "스코프를 추가하고 재설치할 것(README 참고). 그 뒤 수동 실행하면 핀만 마저 한다"
                 )
             log(f"{label}: 게시는 됐지만 핀 실패({err}){hint}")
             failed.append(f"{label}(핀 {err})")

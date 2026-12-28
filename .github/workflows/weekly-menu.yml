@@ -1,17 +1,16 @@
 name: weekly-menu-to-slack
 
 on:
-  # 주 경로: 외부 스케줄러(cron-job.org)가 월요일 10:00 KST부터 10분 간격으로 호출한다
-  # (event_type: weekly). 각 호출은 8분 바운드 폴링이고, 이미 게시·핀돼 있으면 멱등성으로
-  # 수초 내 끝난다.
+  # 유일한 자동 트리거: 외부 스케줄러(cron-job.org)가 월요일 10:00 KST부터 10분 간격으로
+  # 호출한다 (event_type: weekly). 각 호출은 8분 바운드 폴링이고, 이미 게시·핀돼 있으면
+  # 멱등성으로 수초 내 끝난다.
+  #
+  # 중식·석식과 달리 GitHub schedule 백스톱을 일부러 두지 않는다 — 주간메뉴표는 일주일에
+  # 한 번, 월요일 오전 10시에만 올린다(2026-12-28 결정). 이 repo의 GitHub 크론은 6~8시간
+  # 늦게 배달돼, 백스톱을 두면 월요일 저녁이나 화요일에 뒤늦게 올라가게 된다. 10시대에 못
+  # 올린 주는 자동으로 메우지 않고, 필요하면 수동 실행으로만 올린다.
   repository_dispatch:
     types: [weekly]
-  schedule:
-    # UTC 기준. 아래 GitHub 크론은 백스톱이다. 이 repo의 GitHub 크론은 수 시간 늦게
-    # 배달되므로(2026-12 관측: 6~8시간) 정시성은 기대하지 않는다 — 외부 스케줄러가
-    # 죽었거나 식당이 식단표를 늦게 올린 주를 뒤늦게라도 메우는 용도.
-    - cron: '0,20,40 1 * * 1' # 월 10:00·10:20·10:40 KST → 각 50분 폴링
-    - cron: '0 1 * * 2'       # 화 10:00 KST — 월요일까지 식단표가 안 올라온 주
   workflow_dispatch:
     inputs:
       resend:
@@ -43,8 +42,8 @@ concurrency:
 jobs:
   send:
     runs-on: ubuntu-latest
-    # 백스톱 바운드 폴링(최대 50분) + 시작 오버헤드를 수용.
-    timeout-minutes: 55
+    # 바운드 폴링(최대 8분) + 시작 오버헤드를 수용.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -59,13 +58,16 @@ jobs:
         env:
           DATE_INPUT: ${{ inputs.date }}
         run: |
-          #  - schedule(백스톱): 50분 바운드 폴링
-          #  - repository_dispatch(주 경로): 8분 바운드 폴링. 식단표는 대개 주말에 이미
+          #  - repository_dispatch(자동): 8분 바운드 폴링. 식단표는 대개 주말에 이미
           #    올라와 있으므로 보통 수초 만에 끝난다
           #  - workflow_dispatch(수동): 즉시 끝나야 하므로 --once
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "mode=--max-wait 50" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            # 자동 게시는 월요일 10시대(KST)에만 한다. 외부 스케줄러 잡이 다른 요일·시간에
+            # 호출해도(예: 평일 매일인 중식 잡을 복제하고 요일을 안 바꾼 경우) 올리지 않는다.
+            if [ "$(TZ=Asia/Seoul date +%u)" != "1" ] || [ "$(TZ=Asia/Seoul date +%H)" != "10" ]; then
+              echo "월요일 10시대(KST)가 아님 — 게시하지 않고 종료"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
             echo "mode=--max-wait 8" >> "$GITHUB_OUTPUT"
           elif [ "${{ inputs.resend }}" = "true" ]; then
             echo "mode=--once --resend" >> "$GITHUB_OUTPUT"
@@ -81,9 +83,10 @@ jobs:
           fi
 
       - name: Send weekly menu to Slack
+        if: steps.mode.outputs.skip != 'true'
         run: python menu_to_slack.py --weekly ${{ steps.mode.outputs.mode }} ${{ steps.mode.outputs.date }} --prefix "$PREFIX" --note "$NOTE"
         env:
-          # 수동 실행 입력. env로 받아 셸 주입을 막는다(schedule/dispatch에선 빈 값).
+          # 수동 실행 입력. env로 받아 셸 주입을 막는다(dispatch에선 빈 값).
           PREFIX: ${{ inputs.prefix }}
           NOTE: ${{ inputs.note }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
