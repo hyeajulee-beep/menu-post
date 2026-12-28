@@ -12,6 +12,9 @@
     python menu_to_slack.py --meal dinner --date 2026-10-20 --delete-sent-after 2026-10-21T23:00
                                                            # 그 시각 이후 잘못 나간 메시지만 삭제
     python menu_to_slack.py --list-channels                # 봇이 초대된 채널 목록만 출력
+    python menu_to_slack.py --weekly --once                # 이번 주 주간메뉴표 게시 + 핀
+    python menu_to_slack.py --weekly --max-wait 8          # 올라올 때까지 최대 8분 폴링
+    python menu_to_slack.py --weekly --once --dry-run      # 슬랙 전송 없이 확인만
 
 게시 대상: 봇이 멤버인 모든 public/private 채널(/invite @메뉴봇 한 채널 전부). 매 실행 때
 Slack에서 목록을 조회하므로 초대·추방은 다음 끼니부터 반영된다.
@@ -24,7 +27,7 @@ import argparse
 import os
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -49,6 +52,15 @@ MIN_IMAGE_BYTES = 10 * 1024
 
 # 제목 속 임의의 날짜 표기 ('10월12일'/'10월 12' 등). 날짜 오기 포스트 판별·라벨 정리용.
 ANY_DATE_RE = re.compile(r"(\d{1,2})\s*월\s*(\d{1,2})\s*일?")
+
+# 주간메뉴표는 매주 새 포스트가 아니라, 카카오 채널 상단 고정 포스트 하나를 식당이 매주
+# (대개 주말에) 제목·이미지만 갈아 끼운다. 예: '2026-12-28 / 12월 4주차 주간메뉴표'
+# (published_at은 2023년 그대로이고 updated_at만 바뀐다).
+WEEKLY_KEYWORD = "주간"  # 카카오 포스트 제목에서 주간메뉴표를 가려내는 키워드
+WEEKLY_LABEL = "주간메뉴표"  # 슬랙 메시지 첫 줄의 접미어 — 중복 확인·지난 핀 해제의 기준
+ISO_DATE_RE = re.compile(r"(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})")
+# '일'이 필수 — ANY_DATE_RE처럼 선택이면 '12월 4주차'를 12월4일로 읽는다.
+STRICT_DATE_RE = re.compile(r"(\d{1,2})\s*월\s*(\d{1,2})\s*일")
 
 # --date로 지정한 대상 날짜. None이면 실행 시점의 오늘(KST).
 TARGET_DATE = None
@@ -206,11 +218,122 @@ def build_message(posts, date_str, date_re, keyword):
     return "\n".join(lines), ordered
 
 
-def collect_images(posts):
+def week_monday(day):
+    """day가 속한 주의 월요일. 토·일이면 다가오는 월요일 — 다음 주 식단표가 주말에 올라온다."""
+    if day.weekday() >= 5:
+        return day + timedelta(days=7 - day.weekday())
+    return day - timedelta(days=day.weekday())
+
+
+def week_window_start(monday):
+    """monday 주 식단표가 올라오기 시작하는 시점: 직전 토요일 0시(KST)의 unix ts.
+
+    카카오 포스트가 이번 주 것으로 갱신됐는지의 기준이자, 슬랙 중복 확인이 훑을 채널
+    기록의 시작점. 주말에 수동으로 미리 올린 것도 월요일 발동이 찾아내야 중복이 없다.
+    """
+    saturday = monday - timedelta(days=2)
+    return datetime(saturday.year, saturday.month, saturday.day, tzinfo=KST).timestamp()
+
+
+def weekly_title_dates(title, monday):
+    """주간메뉴표 제목에 적힌 날짜들. 연도 없는 'N월N일'은 monday에 가장 가까운 해로 본다."""
+    dates = []
+    for y, m, d in ISO_DATE_RE.findall(title):
+        try:
+            dates.append(date(int(y), int(m), int(d)))
+        except ValueError:
+            pass
+    for m, d in STRICT_DATE_RE.findall(title):
+        candidates = []
+        for year in (monday.year - 1, monday.year, monday.year + 1):
+            try:
+                candidates.append(date(year, int(m), int(d)))
+            except ValueError:
+                pass
+        if candidates:
+            dates.append(min(candidates, key=lambda c: abs((c - monday).days)))
+    return dates
+
+
+def is_weekly_for(post, monday):
+    """주간메뉴표 포스트가 monday 주의 것으로 갱신됐으면 True.
+
+    제목 날짜가 그 주(월~일) 안이면 확정이다. 제목 날짜가 그 주보다 뒤면 다음 주 것을
+    미리 올린 것이므로 아니다 — 금요일 저녁에 뜬 run이 다음 주 표를 이번 주 것으로
+    올리지 않게. 제목에 날짜가 없거나 지난 날짜면 수정 시각으로 판정한다: 식당이
+    이미지만 바꾸고 제목을 안 고쳤거나(일간 포스트에서도 날짜 오기가 있었다) 제목 형식을
+    바꾼 경우로, 직전 토요일 0시 이후에 수정됐으면 이번 주 것으로 본다.
+    """
+    title = post.get("title", "").strip()
+    sunday = monday + timedelta(days=6)
+    dates = weekly_title_dates(title, monday)
+    if any(monday <= d <= sunday for d in dates):
+        return True
+    if any(d > sunday for d in dates):
+        return False
+    ts = post.get("updated_at") or post.get("published_at")
+    if ts and ts / 1000 >= week_window_start(monday):
+        log(f"주간메뉴표 제목 '{title}'에 이번 주 날짜가 없지만 주말 이후 수정됨 — 이번 주 것으로 간주")
+        return True
+    return False
+
+
+def find_weekly_post(posts, monday):
+    """피드에서 monday 주의 주간메뉴표 포스트를 찾는다 (아직 안 올라왔으면 None)."""
+    candidates = [p for p in posts if WEEKLY_KEYWORD in p.get("title", "")]
+    if not candidates:
+        pinned = [p.get("title", "").strip() for p in posts if p.get("pinned")]
+        log(f"제목에 '{WEEKLY_KEYWORD}'이 들어간 포스트 없음 (고정 포스트: {pinned or '없음'})")
+        return None
+    for p in candidates:
+        if is_weekly_for(p, monday):
+            return p
+    for p in candidates:
+        ts = p.get("updated_at") or p.get("published_at")
+        when = datetime.fromtimestamp(ts / 1000, KST).strftime("%m-%d %H:%M") if ts else "?"
+        log(f"주간메뉴표 아직 미갱신 — 현재 '{p.get('title', '').strip()}' (수정 {when})")
+    return None
+
+
+def poll_weekly(monday, timeout):
+    """이번 주 주간메뉴표가 올라올 때까지 POLL_INTERVAL 간격으로 최대 timeout초 확인한다.
+
+    timeout이 0이면 1회만 조회한다. 못 찾으면 None — 다음 발동이 재시도한다.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            posts = fetch_posts()
+        except Exception as e:
+            log(f"카카오 API 호출 실패: {e}")
+            posts = None
+        post = find_weekly_post(posts, monday) if posts is not None else None
+        if post:
+            return post
+        if time.monotonic() >= deadline:
+            log("이번 주 주간메뉴표 없음 — 종료(다음 발동이 재시도)")
+            return None
+        log(f"{POLL_INTERVAL // 60}분 후 재시도")
+        time.sleep(POLL_INTERVAL)
+
+
+def build_weekly_message(post, header, note=""):
+    """첫 줄은 header(중복 확인 기준). 그 아래에 note(수동 실행 때 덧붙이는 안내 문구),
+    포스트 본문 텍스트 순으로 붙인다 — 둘 다 없으면 header 한 줄이다."""
+    lines = [header]
+    lines.extend(line.strip() for line in note.splitlines() if line.strip())
+    for c in post.get("contents", []):
+        if c.get("t") == "text" and c.get("v"):
+            lines.extend(line.strip() for line in c["v"].splitlines() if line.strip())
+    return "\n".join(lines)
+
+
+def collect_images(posts, keep_portrait=False):
     """포스트의 가로(음식) 사진만 다운로드해 (filename, bytes) 리스트로 반환.
 
     세로 이미지(width <= height)는 영양표이므로 제외한다. width/height
-    메타데이터가 없으면 음식 사진 누락을 막기 위해 포함한다.
+    메타데이터가 없으면 음식 사진 누락을 막기 위해 포함한다. keep_portrait이면
+    방향을 가리지 않는다 — 주간메뉴표는 이미지 자체가 내용이라 세로여도 빼면 안 된다.
     """
     images = []
     skipped = 0
@@ -225,7 +348,7 @@ def collect_images(posts):
             if not url or m.get("type") != "image":
                 continue
             w, h = m.get("width") or 0, m.get("height") or 0
-            if w and h and w <= h:  # 세로 = 영양표 → 제외
+            if not keep_portrait and w and h and w <= h:  # 세로 = 영양표 → 제외
                 skipped += 1
                 continue
             try:
@@ -272,22 +395,19 @@ def find_bot_messages(client, channel, header_line, oldest):
             return found
 
 
-def already_sent(client, channel, header_line):
-    """채널에 오늘 같은 끼니(header_line으로 시작하는 봇 메시지)가 이미 있으면 True.
+def find_sent(client, channel, header_line, oldest):
+    """oldest 이후 header_line으로 시작하는 봇 메시지 목록. 조회에 끝내 실패하면 None.
 
-    중복 전송 방지용. 네트워크 오류(IncompleteRead 등)에 대비해 여러 번 재시도하고,
-    끝까지 조회에 실패하면 안전하게 True를 반환해 전송을 보류한다 — 중복보다 누락이
-    낫고, 누락은 다음 백업 크론 실행이 재시도로 메운다. 범위는 대상 날짜 0시 이후 전체.
-
-    단, 인증/설정 오류(FATAL_SLACK_ERRORS)는 재시도·보류가 무의미하므로 삼키지 않고
-    그대로 raise한다 — 조용히 "이미 전송됨"으로 위장돼 run이 success로 뜨는 걸 막는다.
+    네트워크 오류(IncompleteRead 등)에 대비해 여러 번 재시도한다. 단, 인증/설정
+    오류(FATAL_SLACK_ERRORS)는 재시도·보류가 무의미하므로 삼키지 않고 그대로 raise한다
+    — 조용히 "이미 전송됨"으로 위장돼 run이 success로 뜨는 걸 막는다.
     """
     from slack_sdk.errors import SlackApiError
 
     last_err = None
     for attempt in range(4):
         try:
-            return bool(find_bot_messages(client, channel, header_line, day_start_ts()))
+            return find_bot_messages(client, channel, header_line, oldest)
         except SlackApiError as e:
             if e.response.get("error") in FATAL_SLACK_ERRORS:
                 raise
@@ -299,11 +419,22 @@ def already_sent(client, channel, header_line):
             log(f"중복 확인 재시도 {attempt + 1}/4: {e}")
             time.sleep(2)
     log(f"중복 확인 4회 실패 — 중복 방지 위해 전송 보류(백업 크론이 재시도): {last_err}")
-    return True
+    return None
+
+
+def already_sent(client, channel, header_line):
+    """채널에 오늘 같은 끼니(header_line으로 시작하는 봇 메시지)가 이미 있으면 True.
+
+    중복 전송 방지용. 끝까지 조회에 실패하면 안전하게 True를 반환해 전송을 보류한다
+    — 중복보다 누락이 낫고, 누락은 다음 백업 크론 실행이 재시도로 메운다. 범위는 대상
+    날짜 0시 이후 전체.
+    """
+    sent = find_sent(client, channel, header_line, day_start_ts())
+    return sent is None or bool(sent)
 
 
 def delete_existing(client, channel, header_line, oldest=None):
-    """header_line으로 시작하는 기존 봇 메시지와 그 첨부 파일을 삭제한다.
+    """header_line으로 시작하는 기존 봇 메시지와 그 첨부 파일을 삭제하고, 지운 ts들을 반환한다.
 
     chat:write는 봇 자신의 메시지 삭제를, files:write는 봇이 올린 파일 삭제를
     허용하므로 추가 스코프가 필요 없다. 메시지 삭제가 실패하면 raise한다 —
@@ -314,12 +445,12 @@ def delete_existing(client, channel, header_line, oldest=None):
     """
     from slack_sdk.errors import SlackApiError
 
-    deleted = 0
+    deleted = []
     if oldest is None:
         oldest = day_start_ts()
     for msg in find_bot_messages(client, channel, header_line, oldest):
         client.chat_delete(channel=channel, ts=msg["ts"])
-        deleted += 1
+        deleted.append(msg["ts"])
         log(f"기존 메시지 삭제: ts={msg['ts']}")
         for f in msg.get("files", []):
             try:
@@ -328,6 +459,7 @@ def delete_existing(client, channel, header_line, oldest=None):
                 log(f"첨부 파일 삭제 실패(무시): {f.get('id')} — {e.response.get('error')}")
     if not deleted:
         log(f"'{header_line}' 기존 메시지 없음 — 삭제 생략")
+    return deleted
 
 
 def list_member_channels(client):
@@ -461,6 +593,185 @@ def send_to_slack(message, images, resend=False):
         raise RuntimeError(f"일부 채널 전송 실패: {', '.join(failed)}")
 
 
+class ChannelFailure(Exception):
+    """주간메뉴표 게시가 한 채널에서만 실패 — 그 채널만 건너뛰고 나머지는 계속한다."""
+
+
+def post_weekly_to_channel(client, channel, label, message, images, oldest, resend):
+    """주간메뉴표를 한 채널에 게시하고 그 메시지의 ts를 반환한다 (이미 있으면 그 ts).
+
+    일간 메뉴와 달리 텍스트 전용 폴백이 없다 — 표 이미지가 곧 내용이라 이미지 없이
+    제목만 나가면 쓸모가 없고, 그 뒤 중복 확인이 온전한 게시까지 막아 버린다.
+    """
+    from slack_sdk.errors import SlackApiError
+
+    header_line = message.splitlines()[0]
+    deleted = []
+    if resend:
+        deleted = delete_existing(client, channel, header_line, oldest)
+    else:
+        sent = find_sent(client, channel, header_line, oldest)
+        if sent is None:
+            raise ChannelFailure("중복 확인 실패로 전송 보류")
+        if sent:
+            log(f"{label}: '{header_line}' 이미 전송됨 — 전송 생략, 핀만 확인")
+            return min(sent, key=lambda m: float(m["ts"]))["ts"]
+
+    try:
+        client.files_upload_v2(
+            channel=channel,
+            initial_comment=message,
+            file_uploads=[
+                {"content": data, "filename": name, "title": name}
+                for name, data in images
+            ],
+        )
+    except SlackApiError:
+        raise
+    except Exception as e:
+        raise ChannelFailure(f"업로드 실패: {e}")
+    log(f"{label}: 슬랙 전송 완료 (이미지 {len(images)}장 첨부)")
+
+    # 파일 공유 메시지는 업로드 응답에 ts가 없고 채널에 비동기로 나타난다 → 기록에서
+    # 찾는다. resend 직후엔 방금 지운 메시지가 기록에 잠깐 남아 있을 수 있어 제외한다.
+    for _ in range(5):
+        time.sleep(2)
+        fresh = [
+            m
+            for m in find_bot_messages(client, channel, header_line, oldest)
+            if m["ts"] not in deleted
+        ]
+        if fresh:
+            return max(fresh, key=lambda m: float(m["ts"]))["ts"]
+    raise ChannelFailure("게시한 메시지를 채널 기록에서 못 찾아 핀 보류(다음 발동이 핀)")
+
+
+def pin_weekly(client, channel, label, ts, header_re, mine):
+    """ts 메시지를 핀하고, 봇이 예전에 올린 주간메뉴표의 핀은 해제한다.
+
+    지난 주 것을 안 풀면 매주 핀이 쌓인다. 해제 대상은 '이 봇이 쓴, 첫 줄이 주간메뉴표
+    헤더인 메시지'로 한정한다 — 사람이 핀한 다른 메시지는 건드리지 않는다.
+    """
+    from slack_sdk.errors import SlackApiError
+
+    try:
+        client.pins_add(channel=channel, timestamp=ts)
+        log(f"{label}: 핀 완료")
+    except SlackApiError as e:
+        if e.response.get("error") != "already_pinned":
+            raise
+        log(f"{label}: 이미 핀됨")
+
+    for item in client.pins_list(channel=channel).get("items", []):
+        msg = item.get("message") or {}
+        if msg.get("ts") in (None, ts):
+            continue
+        if msg.get("user") not in mine and msg.get("bot_id") not in mine:
+            continue
+        lines = (msg.get("text") or "").splitlines()
+        if not lines or not header_re.fullmatch(lines[0].strip()):
+            continue
+        try:
+            client.pins_remove(channel=channel, timestamp=msg["ts"])
+        except SlackApiError as e:
+            if e.response.get("error") not in ("not_pinned", "no_pin"):
+                raise
+        log(f"{label}: 지난 주간메뉴표 핀 해제 — '{lines[0].strip()}'")
+
+
+def send_weekly_to_slack(message, images, oldest, header_re, resend=False):
+    """봇이 초대된 모든 채널에 주간메뉴표를 게시하고 핀한다.
+
+    게시와 핀은 각각 멱등이다 — 이미 올라가 있으면 다시 올리지 않고 핀만 확인한다.
+    그래서 게시는 됐는데 핀이 실패한 run(핀 스코프 누락 등)은 다음 발동이 핀만 마저 한다.
+    한 채널의 실패는 그 채널만 건너뛰고 계속하되, 끝에 RuntimeError로 run을 실패
+    표시해 Actions에서 보이게 한다.
+    """
+    from slack_sdk import WebClient
+    from slack_sdk.errors import SlackApiError
+
+    client = WebClient(token=os.environ["SLACK_BOT_TOKEN"])
+    auth = client.auth_test()
+    mine = {v for v in (auth.get("user_id"), auth.get("bot_id")) if v}
+    log("봇 인증 확인")
+
+    channels = resolve_channels(client)
+    log(f"게시 대상 채널 {len(channels)}개")
+
+    failed = []
+    for i, (channel, _name) in enumerate(channels, 1):
+        label = f"채널 {i}/{len(channels)}"
+        try:
+            ts = post_weekly_to_channel(
+                client, channel, label, message, images, oldest, resend
+            )
+        except ChannelFailure as e:
+            log(f"{label}: {e} — 이 채널만 건너뜀")
+            failed.append(f"{label}({e})")
+            continue
+        except SlackApiError as e:
+            err = e.response.get("error")
+            if err not in CHANNEL_SCOPED_ERRORS:
+                raise
+            log(f"{label}: 채널 오류({err}) — 이 채널만 건너뜀")
+            failed.append(f"{label}({err})")
+            continue
+
+        try:
+            pin_weekly(client, channel, label, ts, header_re, mine)
+        except SlackApiError as e:
+            err = e.response.get("error")
+            hint = ""
+            if err == "missing_scope":
+                hint = (
+                    f" — 슬랙 앱에 {e.response.get('needed') or 'pins:write, pins:read'} "
+                    "스코프를 추가하고 재설치할 것(README 참고). 그 뒤 다음 발동이 핀만 마저 한다"
+                )
+            log(f"{label}: 게시는 됐지만 핀 실패({err}){hint}")
+            failed.append(f"{label}(핀 {err})")
+
+    if failed:
+        raise RuntimeError(f"일부 채널 실패: {', '.join(failed)}")
+
+
+def run_weekly(args):
+    """이번 주(--date가 있으면 그 날짜가 속한 주) 주간메뉴표를 찾아 게시하고 핀한다."""
+    monday = week_monday(target_date())
+    friday = monday + timedelta(days=4)
+    prefix = f"{args.prefix.strip()} " if args.prefix.strip() else ""
+    week = f"{monday.month}월{monday.day}일~{friday.month}월{friday.day}일"
+    header = f"{prefix}{week} {WEEKLY_LABEL}"
+    # 지난 핀 해제용: 같은 prefix의 주간메뉴표 헤더만 — [TEST] 전송이 정식 핀을 풀지 않게.
+    header_re = re.compile(
+        rf"{re.escape(prefix)}\d{{1,2}}월\d{{1,2}}일~\d{{1,2}}월\d{{1,2}}일 {WEEKLY_LABEL}"
+    )
+    log(f"대상: {header}")
+
+    if args.once:
+        timeout = 0
+    else:
+        timeout = args.max_wait * 60 if args.max_wait is not None else POLL_TIMEOUT
+    post = poll_weekly(monday, timeout)
+    if not post:
+        return
+
+    message = build_weekly_message(post, header, args.note)
+    log(f"카카오 포스트 '{post.get('title', '').strip()}' 매칭:\n{message}")
+
+    images, _ = collect_images([post], keep_portrait=True)
+    if not images:
+        raise RuntimeError("주간메뉴표 이미지를 받지 못함 — 전송 안 함(다음 발동이 재시도)")
+    log(f"이미지 {len(images)}장 첨부")
+
+    if args.dry_run:
+        log("dry-run 모드 — 슬랙 전송 생략")
+        return
+
+    send_weekly_to_slack(
+        message, images, week_window_start(monday), header_re, resend=args.resend
+    )
+
+
 def wait_until_send_time(meal):
     hour, minute = MEALS[meal]["send_at"]
     now = datetime.now(KST)
@@ -552,6 +863,12 @@ def main():
         help="봇이 초대된(게시 대상) 채널 목록만 출력하고 종료. SLACK_BOT_TOKEN 필요",
     )
     parser.add_argument(
+        "--weekly",
+        action="store_true",
+        help="끼니 대신 이번 주 주간메뉴표(카카오 상단 고정 포스트)를 게시하고 핀한다. "
+        "--once/--max-wait/--resend/--date/--prefix/--dry-run과 함께 쓸 수 있다",
+    )
+    parser.add_argument(
         "--once",
         action="store_true",
         help="카카오를 1회만 조회하고 종료(폴링 안 함). 반복 시도는 외부 스케줄러가 담당",
@@ -580,7 +897,8 @@ def main():
         type=date.fromisoformat,
         default=None,
         metavar="YYYY-MM-DD",
-        help="오늘 대신 이 날짜의 끼니를 찾는다(누락분 지연 전송용, --once와 함께 사용)",
+        help="오늘 대신 이 날짜의 끼니를 찾는다(누락분 지연 전송용, --once와 함께 사용). "
+        "--weekly에서는 이 날짜가 속한 주",
     )
     parser.add_argument(
         "--delete-sent-after",
@@ -595,6 +913,12 @@ def main():
         help="메시지 첫 줄 앞에 붙일 표시(예: [TEST]). 헤더가 달라지므로 정식 전송의 "
         "중복 방지와 서로 영향을 주지 않는다",
     )
+    parser.add_argument(
+        "--note",
+        default="",
+        help="--weekly 전용: 헤더 아래에 덧붙일 안내 문구(공지 등). 첫 줄(헤더)은 그대로라 "
+        "중복 방지에는 영향이 없다",
+    )
     args = parser.parse_args()
 
     if args.list_channels:
@@ -606,11 +930,19 @@ def main():
         for i, (cid, name) in enumerate(resolve_channels(client), 1):
             print(f"{i}\t{cid}\t#{name}")
         return
-    if not args.meal:
-        parser.error("--meal 또는 --list-channels 중 하나가 필요")
-
     global TARGET_DATE
     TARGET_DATE = args.date
+
+    if args.weekly:
+        if args.meal or args.delete_sent_after:
+            parser.error("--weekly는 --meal/--delete-sent-after와 함께 쓸 수 없음")
+        run_weekly(args)
+        return
+    if not args.meal:
+        parser.error("--meal, --weekly, --list-channels 중 하나가 필요")
+    if args.note.strip():
+        parser.error("--note는 --weekly 전용")
+
     keyword = MEALS[args.meal]["keyword"]
     day = target_date()
     date_str = f"{day.month}월{day.day}일"

@@ -9,6 +9,8 @@
 
 - **중식**: 평일 11:00 KST
 - **석식**: 평일 17:30 KST
+- **주간메뉴표**: 월요일 10:00 KST — 한 주 식단표 이미지를 올리고 채널에 **핀**한다
+  (지난 주 것은 핀 해제). 자세한 동작은 아래 [주간메뉴표](#주간메뉴표) 참고
 - 두 경로로 이중화: 외부 스케줄러(cron-job.org)가 창 동안 10분 간격으로 호출하는 주
   경로(`--no-wait --max-wait 8`)와, GitHub 크론이 창 초입에 띄우는 자립형 백스톱(한 번만
   떠도 게시 시점까지 폴링하는 `--no-wait --max-wait 50 --allow-partial`).
@@ -26,9 +28,9 @@
    채널 ID를 따로 적어둘 필요 없이 다음 끼니부터 게시된다
 
 봇 스코프(매니페스트에 포함): `chat:write`, `files:write`, `channels:history`, `groups:history`,
-`channels:read`, `groups:read`
+`channels:read`, `groups:read`, `pins:write`, `pins:read`
 — `*:history` 두 개는 **중복 전송 방지**를 위해 채널 기록을 읽는 데, `*:read` 두 개는 **초대된
-채널 자동 탐색**(`users.conversations`)에 쓴다.
+채널 자동 탐색**(`users.conversations`)에, `pins:*` 두 개는 **주간메뉴표 핀/지난 핀 해제**에 쓴다.
 
 > 봇 이름/설명은 `slack-app-manifest.yaml`에서 바꿀 수 있다.
 
@@ -37,12 +39,18 @@
 봇에 새 권한(scope)을 추가하면 반드시 재설치해야 새 토큰에 반영된다.
 
 1. https://api.slack.com/apps → 해당 앱 → **OAuth & Permissions** → Bot Token Scopes에
-   추가 (예: 초대된 채널 자동 탐색을 위해 `channels:read`, `groups:read`)
+   추가 (예: 초대된 채널 자동 탐색을 위해 `channels:read`, `groups:read`, 주간메뉴표 핀을
+   위해 `pins:write`, `pins:read`)
 2. 상단 배너의 **Reinstall to Workspace** → 새 `xoxb-` 토큰 복사
 3. GitHub Secret 갱신: `gh secret set SLACK_BOT_TOKEN --repo <owner>/menu-post --body '<새 토큰>'`
+   (재설치 후에도 토큰 문자열이 그대로면 생략)
 
 > `channels:read`/`groups:read`가 없는 구 토큰으로 돌면 스크립트가 `missing_scope`를 로그하고
 > `SLACK_CHANNEL_ID` 시크릿의 채널 하나로 폴백한다. 재설치 전까지 기존 채널 게시는 끊기지 않는다.
+>
+> `pins:write`/`pins:read`가 없으면 주간메뉴표 **게시는 되지만 핀이 안 되고** run이 실패로
+> 표시된다(중식·석식은 무영향). 스코프를 추가한 뒤 `weekly-menu-to-slack`을 수동 실행하거나
+> 다음 발동을 기다리면, 다시 올리지 않고 핀만 마저 한다.
 
 ### 2. GitHub 설정
 
@@ -66,7 +74,7 @@ GitHub 자체 크론은 정시 발동이 매우 불안정하다(수십 분~수 �
    - Repository access: `menu-post`만 선택
    - Permissions → **Contents: Read and write** (repository_dispatch 트리거에 필요)
    - 만료일 설정 후 토큰 복사
-2. **cron-job.org 가입(무료)** → 크론잡 2개 생성. 공통 설정:
+2. **cron-job.org 가입(무료)** → 크론잡 3개 생성. 공통 설정:
    - URL: `https://api.github.com/repos/hyeajulee-beep/menu-post/dispatches`
    - Method: `POST`
    - Request headers:
@@ -78,6 +86,9 @@ GitHub 자체 크론은 정시 발동이 매우 불안정하다(수십 분~수 �
      Request body `{"event_type":"lunch"}`
    - 석식 잡: 평일(월~금) **17:30~18:20, 10분 간격**(분 `0,10,20,30,40,50`, 시 `17,18`
      중 창에 맞게), Request body `{"event_type":"dinner"}`
+   - 주간메뉴표 잡: **월요일만 10:00~10:50, 10분 간격**(분 `0,10,20,30,40,50`, 시 `10`,
+     요일 월), Request body `{"event_type":"weekly"}`. 이 잡이 없으면 주간메뉴표는 GitHub
+     백스톱 크론으로만 올라가 월요일 오후~저녁에야 게시된다
 3. 저장 후 cron-job.org의 **TEST RUN**으로 즉시 한 번 호출 → Actions 탭에 `repository_dispatch` 실행이 뜨는지 확인
 4. **점검(중요)**: 크론잡이 *단발*이 아니라 창 동안 **10분 간격으로 실제 반복 발동**하는지
    cron-job.org 실행 로그로 확인한다. 간격 설정이 누락돼 하루 1회(11:00)만 발동하면, 카카오가
@@ -117,6 +128,12 @@ python menu_to_slack.py --meal lunch --once
 
 # 누락된 지난 끼니를 늦게 전송 (Actions 수동 실행의 date 입력과 같다)
 python menu_to_slack.py --meal dinner --once --date 2026-10-21
+
+# 주간메뉴표: 슬랙 전송 없이 이번 주 것이 올라왔는지만 확인
+python menu_to_slack.py --weekly --once --dry-run
+
+# 주간메뉴표 실제 게시 + 핀 (이미 올라가 있으면 다시 올리지 않고 핀만 확인)
+python menu_to_slack.py --weekly --once
 ```
 
 ## 동작 방식
@@ -140,7 +157,7 @@ python menu_to_slack.py --meal dinner --once --date 2026-10-21
 - `concurrency: menu-to-slack`(cancel-in-progress: false)로 두 경로가 겹쳐도 러너를 다중
   점유하지 않는다 — 폴링 중인 run은 유지되고, 뒤에 겹친 run은 큐잉됐다 멱등성으로 빠르게 skip.
 - 오늘 날짜(`N월N일`) + 끼니 키워드(`중식`/`석식`)가 제목에 포함된 포스트를 수집
-  (상단 고정 주간메뉴표는 제외)
+  (상단 고정 주간메뉴표는 제외 — 그건 `--weekly`가 따로 올린다)
 - **끼니 표기가 빠진 포스트 구제**: 제목에 날짜는 있는데 `중식`/`석식`이 없는 포스트는
   피드에서 앞뒤로 가장 가까운 끼니 확정 포스트의 끼니로 귀속한다. 하루 포스트는 끼니별로
   연속된 묶음(카테고리들 → 본식 순)으로 올라오고 묶음 사이 간격도 수십 초라 시간으로는
@@ -163,6 +180,37 @@ python menu_to_slack.py --meal dinner --once --date 2026-10-21
   시작하는 봇 메시지)가 이미 있으면 그 채널은 생략 — 스케줄러가 10분 간격으로 여러 번 발동하거나
   수동+자동이 겹쳐도 같은 끼니를 두 번 올리지 않고, 일부 채널만 실패한 run의 재실행도 안전하다
 - 이미지 첨부 실패 시 텍스트만이라도 전송
+
+## 주간메뉴표
+
+워크플로 `weekly-menu-to-slack`(`.github/workflows/weekly-menu.yml`)이
+`python menu_to_slack.py --weekly`를 돌린다. 메시지는 `12월28일~1월1일 주간메뉴표` 한 줄 +
+식단표 이미지이고, 게시 대상은 끼니와 같이 봇이 초대된 모든 채널이다.
+
+- **원본**: 식당은 주간메뉴표를 매주 새로 올리지 않고, 카카오 채널 **상단 고정 포스트 하나의
+  제목·이미지를 매주(대개 주말에) 갈아 끼운다**. 예: `2026-12-28 / 12월 4주차 주간메뉴표`.
+  그래서 "포스트가 있는가"가 아니라 "이번 주 것으로 갱신됐는가"를 본다
+- **이번 주 것인지 판정**: 제목에 `주간`이 들어간 포스트 중, 제목 날짜가 이번 주(월~일)에
+  들면 확정. 제목 날짜가 이번 주보다 뒤면 다음 주 것이므로 올리지 않는다. 제목에 날짜가
+  없거나 지난 날짜면(이미지만 바꾸고 제목을 안 고친 경우) 수정 시각이 직전 토요일 0시
+  이후일 때만 이번 주 것으로 본다. 아직 갱신 전이면 올리지 않고 다음 발동이 재시도한다
+- **트리거**: 주 경로는 cron-job.org의 `repository_dispatch`(`weekly`, 월 10:00~10:50 10분
+  간격, 각 8분 폴링). GitHub 크론(월 10:00·10:20·10:40, 화 10:00 KST 명목)은 백스톱으로,
+  이 repo에선 수 시간 늦게 배달되므로 외부 스케줄러가 죽었거나 식당이 늦게 올린 주를
+  뒤늦게 메우는 용도다(각 50분 폴링). 중식·석식과 concurrency 그룹이 달라 서로 막지 않는다
+- **핀**: 게시한 메시지를 핀하고, 봇이 예전에 올린 주간메뉴표의 핀은 해제한다(매주 핀이
+  쌓이지 않게). 해제 대상은 '이 봇이 쓴, 첫 줄이 주간메뉴표 헤더인 메시지'뿐이라 사람이
+  핀한 다른 메시지는 건드리지 않는다
+- **멱등성**: 게시와 핀을 각각 확인한다. 직전 토요일 0시 이후 채널 기록에 같은 주 헤더의
+  봇 메시지가 있으면 다시 올리지 않고 핀만 확인하므로, 반복 발동해도 한 번만 올라가고
+  '게시는 됐는데 핀 실패'한 run은 다음 발동이 핀만 마저 한다. 단, 누가 핀을 풀어도 그 주의
+  남은 발동(월요일 10시대 + 백스톱)이 다시 핀한다
+- **텍스트 폴백 없음**: 표 이미지가 곧 내용이므로 이미지를 못 받으면 아무것도 올리지 않고
+  run을 실패로 표시한다
+- **수동 실행**: Actions → `weekly-menu-to-slack` → **Run workflow**. `resend`는 지우고 다시
+  올려 핀을 새 메시지로 옮기고, `date`는 그 날짜가 속한 주를, `prefix`(예: `[TEST]`)는 정식
+  게시·핀과 섞이지 않는 테스트 전송을 한다. `note`는 제목 아래에 안내 문구(공지 등)를
+  덧붙인다 — 자동 발동에는 붙지 않는다. 토·일에 실행하면 다가오는 주가 대상이다
 
 ## 알려진 제약
 

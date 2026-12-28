@@ -14,6 +14,8 @@ oauth_config:
       - groups:history
       - channels:read
       - groups:read
+      - pins:write
+      - pins:read
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
